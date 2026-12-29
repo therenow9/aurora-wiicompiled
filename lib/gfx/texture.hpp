@@ -22,6 +22,10 @@ struct TextureUpload {
 void queue_texture_upload(TextureUpload upload);
 void queue_texture_upload_data(const uint8_t* data, uint32_t bytesPerRow, uint32_t rowsPerImage,
                                wgpu::TexelCopyTextureInfo tex, wgpu::Extent3D size);
+// Upload staging for callers that write texels in place: `rowsPerImage` rows at the copy pitch
+// AURORA_ALIGN(bytesPerRow, 256), with `range.offset` for the upload layout. Returns nullptr when the staging is
+// full. Queue the upload with queue_texture_upload once every row is written.
+uint8_t* map_texture_upload(uint32_t bytesPerRow, uint32_t rowsPerImage, Range& range);
 
 struct TextureFormatInfo {
   uint8_t blockWidth;
@@ -44,6 +48,10 @@ struct TextureRef {
   u32 gxFormat;
   bool hasArbitraryMips = false;
   bool isReplacement = false;
+  // Owned by the GX texture cache (FIFO processor thread): bumped on every in-place content rewrite, and the
+  // last GX texture frame whose draws sampled this texture (UINT64_MAX: never).
+  uint32_t contentVersion = 0;
+  uint64_t lastSampledFrame = UINT64_MAX;
 
   TextureRef(wgpu::Texture texture, wgpu::TextureView sampleTextureView, wgpu::TextureView attachmentTextureView,
              wgpu::Extent3D size, wgpu::TextureFormat format, uint32_t mipCount, u32 gxFormat)

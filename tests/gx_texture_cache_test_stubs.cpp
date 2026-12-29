@@ -1,21 +1,30 @@
 #include "gx/texture.hpp"
 
+#include "gfx/presentation.hpp"
 #include "gfx/tex_palette_conv.hpp"
 #include "gfx/tex_copy_conv.hpp"
 #include "gfx/texture_convert.hpp"
 #include "gfx/texture_replacement.hpp"
 #include "internal.hpp"
 
+#include <absl/container/flat_hash_map.h>
+#include <xxhash.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <fmt/format.h>
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace {
 uint64_t s_textureAllocations = 0;
+uint64_t s_textureWrites = 0;
+std::vector<const aurora::gfx::TextureRef*> s_writtenTextures;
+absl::flat_hash_map<const aurora::gfx::TextureRef*, uint64_t> s_uploadedContent;
 uint64_t s_paletteConversions = 0;
 uint64_t s_copyAllocations = 0;
+uint64_t s_guestWriteGeneration = AURORA_GUEST_WRITE_UNTRACKED;
 aurora::gfx::TextureHandle s_replacement;
 std::optional<aurora::texture::TextureSourceKey> s_sourceKey;
 aurora::gfx::TextureHandle s_sourceReplacement;
@@ -47,9 +56,14 @@ gfx::TextureHandle make_texture_handle(uint32_t width, uint32_t height, u32 form
 }
 
 void reset_texture_stubs() {
+  g_config.allowTextureDumps = false;
   s_textureAllocations = 0;
+  s_textureWrites = 0;
+  s_writtenTextures.clear();
+  s_uploadedContent.clear();
   s_paletteConversions = 0;
   s_copyAllocations = 0;
+  s_guestWriteGeneration = AURORA_GUEST_WRITE_UNTRACKED;
   s_replacement.reset();
   s_sourceKey.reset();
   s_sourceReplacement.reset();
@@ -58,8 +72,15 @@ void reset_texture_stubs() {
 }
 
 uint64_t texture_allocations() { return s_textureAllocations; }
+uint64_t texture_writes() { return s_textureWrites; }
+const std::vector<const gfx::TextureRef*>& written_textures() { return s_writtenTextures; }
+std::optional<uint64_t> uploaded_content(const gfx::TextureHandle& handle) {
+  const auto it = s_uploadedContent.find(handle.get());
+  return it != s_uploadedContent.end() ? std::optional{it->second} : std::nullopt;
+}
 uint64_t palette_conversions() { return s_paletteConversions; }
 uint64_t copy_allocations() { return s_copyAllocations; }
+void set_guest_write_generation(uint64_t generation) { s_guestWriteGeneration = generation; }
 void set_replacement(gfx::TextureHandle handle, uint64_t id) {
   s_replacement = std::move(handle);
   s_replacementId = id;
@@ -73,6 +94,10 @@ void set_source_replacement(aurora::texture::TextureSourceKey key, gfx::TextureH
 } // namespace aurora::gx
 
 namespace aurora::gfx {
+namespace presentation {
+uint64_t guest_write_generation(const void*, size_t) noexcept { return s_guestWriteGeneration; }
+} // namespace presentation
+
 uint64_t calc_texture_size(wgpu::TextureFormat format, uint32_t width, uint32_t height, uint32_t mips) noexcept {
   uint64_t total = 0;
   for (uint32_t mip = 0; mip < mips; ++mip) {
@@ -86,7 +111,14 @@ TextureHandle new_static_texture_2d(uint32_t width, uint32_t height, uint32_t mi
   ++s_textureAllocations;
   auto handle = gx::testing::make_texture_handle(width, height, gxFormat);
   handle->mipCount = mips;
+  s_uploadedContent[handle.get()] = XXH64(data.data(), data.size(), 0);
   return handle;
+}
+
+void write_texture(TextureRef& ref, ArrayRef<uint8_t> data) noexcept {
+  ++s_textureWrites;
+  s_writtenTextures.push_back(&ref);
+  s_uploadedContent[&ref] = XXH64(data.data(), data.size(), 0);
 }
 
 TextureHandle new_conv_texture(uint32_t width, uint32_t height, u32 gxFormat, const char* label) noexcept {
@@ -133,7 +165,7 @@ std::optional<ReplacementResult> find_pointer_replacement(const GXTexObj_& obj) 
                               : std::nullopt;
 }
 
-bool should_build_source_key() noexcept { return s_sourceKey.has_value(); }
+bool should_build_source_key() noexcept { return s_sourceKey.has_value() || g_config.allowTextureDumps; }
 
 std::optional<ReplacementResult> find_source_replacement(const GXTexObj_& obj,
                                                          const aurora::texture::TextureSourceKey& sourceKey) noexcept {

@@ -30,19 +30,20 @@ wgpu::Extent3D physical_size(wgpu::Extent3D size, TextureFormatInfo info) {
   return {.width = width, .height = height, .depthOrArrayLayers = size.depthOrArrayLayers};
 }
 
-bool setup_swizzle(wgpu::TextureComponentSwizzleDescriptor& swizzle, u32 format) noexcept {
+// R8 storage (GX_TF_R8_PC, unmipped GX_TF_I8) is sampled as RRRR, RG8 storage (GX_TF_RG8_PC) as RRRG.
+bool setup_swizzle(wgpu::TextureComponentSwizzleDescriptor& swizzle, wgpu::TextureFormat format) noexcept {
   if (!webgpu::g_textureComponentSwizzleSupported) {
     return false;
   }
 
   switch (format) {
-  case GX_TF_R8_PC:
+  case wgpu::TextureFormat::R8Unorm:
     swizzle.swizzle.r = wgpu::ComponentSwizzle::R;
     swizzle.swizzle.g = wgpu::ComponentSwizzle::R;
     swizzle.swizzle.b = wgpu::ComponentSwizzle::R;
     swizzle.swizzle.a = wgpu::ComponentSwizzle::R;
     return true;
-  case GX_TF_RG8_PC:
+  case wgpu::TextureFormat::RG8Unorm:
     swizzle.swizzle.r = wgpu::ComponentSwizzle::R;
     swizzle.swizzle.g = wgpu::ComponentSwizzle::R;
     swizzle.swizzle.b = wgpu::ComponentSwizzle::R;
@@ -97,12 +98,46 @@ u16 wgpu_aniso(GXAnisotropy aniso) {
 }
 } // namespace
 
+// Unmipped GX_TF_I8 detiles straight into upload staging, skipping the intermediate buffer. Returns false, having
+// queued nothing, when the regular path must handle the upload.
+static bool upload_i8_direct(const TextureRef& ref, ArrayRef<uint8_t> data) noexcept {
+  if constexpr (!UseTextureBuffer) {
+    return false;
+  }
+  if (ref.gxFormat != GX_TF_I8 || ref.mipCount != 1 || ref.size.depthOrArrayLayers != 1 ||
+      (ref.format != wgpu::TextureFormat::R8Unorm && ref.format != wgpu::TextureFormat::RGBA8Unorm)) {
+    return false;
+  }
+  if (data.size() < i8_tiled_size(ref.size.width, ref.size.height)) {
+    return false;
+  }
+  const bool rgba = ref.format == wgpu::TextureFormat::RGBA8Unorm;
+  const uint32_t bytesPerRow = ref.size.width * (rgba ? 4 : 1);
+  Range range;
+  uint8_t* dst = map_texture_upload(bytesPerRow, ref.size.height, range);
+  if (dst == nullptr) {
+    return false;
+  }
+  decode_i8_level(rgba, ref.size.width, ref.size.height, data.data(), dst, AURORA_ALIGN(bytesPerRow, 256));
+  const wgpu::TexelCopyBufferLayout layout{
+      .offset = range.offset,
+      .bytesPerRow = bytesPerRow,
+      .rowsPerImage = ref.size.height,
+  };
+  queue_texture_upload(TextureUpload{layout, wgpu::TexelCopyTextureInfo{.texture = ref.texture}, ref.size});
+  return true;
+}
+
 TextureHandle new_static_texture_2d(uint32_t width, uint32_t height, uint32_t mips, u32 format, ArrayRef<uint8_t> data,
                                     bool tlut, const char* label) noexcept {
   ZoneScoped;
 
   auto handle = new_dynamic_texture_2d(width, height, mips, format, label);
   auto& ref = *handle;
+
+  if (!tlut && upload_i8_direct(ref, data)) {
+    return handle;
+  }
 
   ConvertedTexture converted;
   if (ref.gxFormat != InvalidTextureFormat) {
@@ -111,7 +146,7 @@ TextureHandle new_static_texture_2d(uint32_t width, uint32_t height, uint32_t mi
       CHECK(ref.mipCount == 1, "new_static_texture_2d[{}]: expected tlut mipCount 1, got {}", label, ref.mipCount);
       converted = convert_tlut(ref.gxFormat, ref.size.width, data);
     } else {
-      converted = convert_texture(ref.gxFormat, ref.size.width, ref.size.height, ref.mipCount, data);
+      converted = convert_texture(ref.gxFormat, ref.format, ref.size.width, ref.size.height, ref.mipCount, data);
     }
     if (!converted.data.empty()) {
       data = converted.data;
@@ -158,7 +193,7 @@ TextureHandle new_static_texture_2d(uint32_t width, uint32_t height, uint32_t mi
 TextureHandle new_dynamic_texture_2d(uint32_t width, uint32_t height, uint32_t mips, u32 gxFormat,
                                      const char* label) noexcept {
   ZoneScopedS(3);
-  const auto wgpuFormat = to_wgpu(gxFormat);
+  const auto wgpuFormat = static_texture_format(gxFormat, mips);
   const wgpu::Extent3D size{
       .width = width,
       .height = height,
@@ -182,7 +217,7 @@ TextureHandle new_dynamic_texture_2d(uint32_t width, uint32_t height, uint32_t m
       .mipLevelCount = mips,
   };
   wgpu::TextureComponentSwizzleDescriptor swizzle;
-  if (setup_swizzle(swizzle, gxFormat)) {
+  if (setup_swizzle(swizzle, wgpuFormat)) {
     textureViewDescriptor.nextInChain = &swizzle;
   }
   auto textureView = texture.CreateView(&textureViewDescriptor);
@@ -259,9 +294,14 @@ TextureHandle new_conv_texture(uint32_t width, uint32_t height, u32 gxFormat, co
 void write_texture(TextureRef& ref, ArrayRef<uint8_t> data) noexcept {
   ZoneScoped;
 
+  if (upload_i8_direct(ref, data)) {
+    ref.hasArbitraryMips = false;
+    return;
+  }
+
   ConvertedTexture converted;
   if (ref.gxFormat != InvalidTextureFormat) {
-    converted = convert_texture(ref.gxFormat, ref.size.width, ref.size.height, ref.mipCount, data);
+    converted = convert_texture(ref.gxFormat, ref.format, ref.size.width, ref.size.height, ref.mipCount, data);
     ref.hasArbitraryMips = converted.hasArbitraryMips;
     if (!converted.data.empty()) {
       data = converted.data;

@@ -210,6 +210,8 @@ constexpr std::array<AuroraBackend, 0> PreferredBackendOrder{};
 #endif
 
 bool g_initialFrame = false;
+// Graphics setup can fail before the renderer exists; shutdown must not tear down what never started.
+bool g_gxInitialized = false;
 
 constexpr const char* backend_name(AuroraBackend backend) noexcept {
   switch (backend) {
@@ -336,7 +338,14 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
   }
 
   if (!windowCreated) {
-    if (firstGraphicsError.empty()) {
+    if (const auto cpuAdapter = webgpu::ignored_cpu_adapter(); !cpuAdapter.empty()) {
+      // Only a software renderer (llvmpipe inside a Flatpak without the host's GPU driver) was found.
+      firstGraphicsError = fmt::format(
+          "No graphics card driver is available; only the software renderer {} was found. Install or update "
+          "your GPU driver. When running inside Flatpak, also install the Flatpak GL driver extension that "
+          "matches your host driver.",
+          cpuAdapter);
+    } else if (firstGraphicsError.empty()) {
       firstGraphicsError = "No supported graphics backend is available";
     }
     SDL_SetError("%s", firstGraphicsError.c_str());
@@ -395,6 +404,9 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
   rmlui::initialize(size);
 #endif
 
+#ifdef AURORA_ENABLE_GX
+  g_gxInitialized = true;
+#endif
   g_initialFrame = true;
   g_config.desiredBackend = selectedBackend;
   return {
@@ -410,21 +422,24 @@ void shutdown() noexcept {
   video::shutdown();
   audio::shutdown();
 #ifdef AURORA_ENABLE_GX
-  gx::fifo::shutdown();
-  gfx::render_worker::synchronize();
+  if (g_gxInitialized) {
+    g_gxInitialized = false;
+    gx::fifo::shutdown();
+    gfx::render_worker::synchronize();
 #ifdef AURORA_ENABLE_RMLUI
-  rmlui::shutdown();
+    rmlui::shutdown();
 #endif
-  g_metalfxSlots = {};
-  g_metalfxPendingOutput = nullptr;
-  g_metalfxNextSlot = 0;
-  g_metalfxFailed = false;
-  g_metalfxRequested.store(false);
-  g_metalfxSupported.store(false);
-  g_metalfxStatus.store(AURORA_METALFX_DISABLED);
-  imgui::shutdown();
-  gfx::shutdown();
-  webgpu::shutdown();
+    g_metalfxSlots = {};
+    g_metalfxPendingOutput = nullptr;
+    g_metalfxNextSlot = 0;
+    g_metalfxFailed = false;
+    g_metalfxRequested.store(false);
+    g_metalfxSupported.store(false);
+    g_metalfxStatus.store(AURORA_METALFX_DISABLED);
+    imgui::shutdown();
+    gfx::shutdown();
+    webgpu::shutdown();
+  }
 #endif
   gamepad::shutdown();
   window::shutdown();
@@ -536,7 +551,18 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
                      const gfx::InterpolationReplay& replay) {
     const auto presentMode = webgpu::g_graphicsConfig.surfaceConfiguration.presentMode;
     const bool blockingPresent = presentMode == wgpu::PresentMode::Fifo || presentMode == wgpu::PresentMode::FifoRelaxed;
-    const auto present = [&](wgpu::CommandEncoder& encoder, bool finalPresent, bool show) {
+    // A headless window never reaches the screen: render and submit as usual, but skip the acquire, blit and present.
+    const bool headless = window::is_headless();
+    // The last present's Present call time, for the vblank pacer.
+    uint64_t lastPresentCallNanos = 0;
+    // `presentAt` is when the image should reach the surface (0: immediately). All GPU work,
+    // including the surface acquire and blit, is submitted first and only the Present call waits, so
+    // that work's variable cost cannot push the present late. Holding the acquired texture across the
+    // wait is safe: every surface reconfiguration path synchronizes with this worker first.
+    const auto present = [&](wgpu::CommandEncoder& encoder, bool finalPresent, bool show, uint64_t presentAt,
+                             bool reportNativeReady, uint64_t contentNanos) {
+      lastPresentCallNanos = 0;
+      show = show && !headless;
       if (show && blockingPresent) {
         const wgpu::CommandBufferDescriptor sceneDescriptor{.label = "Scene command buffer"};
         const auto sceneCommands = encoder.Finish(&sceneDescriptor);
@@ -550,6 +576,8 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       wgpu::TextureView currentView;
       auto surfaceStatus = wgpu::SurfaceGetCurrentTextureStatus::Error;
       uint64_t surfaceWaitNanos = 0;
+      uint64_t acquireNanos = 0;
+      uint64_t acquireStartNanos = 0;
       if (show) {
         window::SurfaceLock surfaceLock;
 
@@ -559,11 +587,19 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
           const uint64_t acquireStart = gfx::presentation::now_nanos();
           g_surface.GetCurrentTexture(&surfaceTexture);
           surfaceWaitNanos = gfx::presentation::now_nanos() - acquireStart;
+          acquireNanos = surfaceWaitNanos;
+          acquireStartNanos = acquireStart;
           surfaceStatus = surfaceTexture.status;
 
-          if (surfaceStatus == wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal) {
+          // A suboptimal texture can still be presented; the swapchain is rebuilt afterwards.
+          if (surfaceStatus == wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal ||
+              surfaceStatus == wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal) {
             currentTexture = std::move(surfaceTexture.texture);
             currentView = currentTexture.CreateView();
+          }
+          if (surfaceStatus == wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal) {
+            Log.info("Surface texture is SuccessSuboptimal, reconfiguring swapchain");
+            window::push_custom_event(window::CustomEvent::RefreshSurface);
           }
         }
       }
@@ -626,7 +662,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
           pass.End();
         }
 
-        {
+        if (imguiDrawData) {
           const std::array attachments{
               wgpu::RenderPassColorAttachment{
                   .view = currentView,
@@ -671,14 +707,22 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       }
       if (canPresent && g_surface) {
         ZoneScopedN("Present");
+        const uint64_t readyNanos = gfx::presentation::now_nanos();
+        if (reportNativeReady) {
+          gfx::presentation::report_native_ready(schedule, readyNanos);
+        }
+        gfx::presentation::wait_until(presentAt);
+        const uint64_t wakeNanos = gfx::presentation::now_nanos();
         wgpu::ConvertibleStatus status = wgpu::Status::Error;
+        uint64_t presentCallNanos = 0;
         {
           window::SurfaceLock surfaceLock;
 
-          if (window::is_presentable()) {
-            const uint64_t presentStart = gfx::presentation::now_nanos();
+          // Another thread may have released the surface since it was checked above.
+          if (window::is_presentable() && g_surface) {
+            presentCallNanos = gfx::presentation::now_nanos();
             status = g_surface.Present();
-            surfaceWaitNanos += gfx::presentation::now_nanos() - presentStart;
+            surfaceWaitNanos += gfx::presentation::now_nanos() - presentCallNanos;
           }
         }
         if (blockingPresent) {
@@ -687,7 +731,9 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
 
         if (status) {
           gfx::after_present();
-          gfx::presentation::record_present(false);
+          gfx::presentation::record_present(false, !finalPresent, surfaceWaitNanos, presentAt, readyNanos, wakeNanos,
+                                            presentCallNanos, acquireNanos, acquireStartNanos, contentNanos);
+          lastPresentCallNanos = presentCallNanos;
         } else {
           Log.warn("Surface present failed");
           webgpu::release_surface();
@@ -697,7 +743,6 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
         case wgpu::SurfaceGetCurrentTextureStatus::Timeout:
           Log.warn("Surface texture acquisition timed out");
           break;
-        case wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal:
         case wgpu::SurfaceGetCurrentTextureStatus::Outdated:
           Log.info("Surface texture is {}, reconfiguring swapchain", magic_enum::enum_name(surfaceStatus));
           window::push_custom_event(window::CustomEvent::RefreshSurface);
@@ -708,7 +753,8 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
           break;
         case wgpu::SurfaceGetCurrentTextureStatus::Error:
           Log.warn("Surface texture is {}, dropping surface", magic_enum::enum_name(surfaceStatus));
-          g_surface = {};
+          // Other threads read and reconfigure the surface under the surface lock.
+          webgpu::drop_surface();
           break;
         default:
           if (!window::is_presentable()) {
@@ -737,22 +783,86 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       return !blockingPresent ||
              gfx::presentation::admit_display_present(std::max(presentAt, gfx::presentation::now_nanos()));
     };
-    for (uint32_t slot = 0; slot < slots; ++slot) {
-      // A slot that would only show after the next one is due adds latency without motion.
-      if (const uint64_t next = deadline(slot + 1); next != 0 && gfx::presentation::now_nanos() >= next) {
-        continue;
+    // Vblank pacing (opt-in, FIFO with interpolation): each vblank gets the last slot due before its latch,
+    // presented just after the previous latch so a stall of most of a period still makes it. An image that
+    // misses its latch takes the next vblank, and that vblank's own slot is dropped.
+    const auto grid = gfx::presentation::vblank_paced_presents() && blockingPresent && slots != 0 &&
+                              schedule.baseNanos != 0 && schedule.intervalNanos != 0
+                          ? gfx::presentation::tracked_vblank_grid()
+                          : std::nullopt;
+    // When to present `slot` (the native frame is slot `slots`), 0 for at once; or why it is dropped.
+    enum class VBlankDrop { None, Surplus, Late };
+    const auto vblank_present = [&](uint32_t slot, uint64_t& at) -> VBlankDrop {
+      const uint64_t period = grid->periodNanos;
+      const uint64_t lead = gfx::presentation::vblank_latch_lead(period);
+      const uint64_t vblank = grid->first_after(deadline(slot) + lead);
+      // A late image already holds this vblank, or the next slot is due by the same latch. The native
+      // frame never yields to the next frame's first slot, which may not arrive in time.
+      const uint64_t shown = gfx::presentation::last_shown_vblank();
+      if ((shown != 0 && vblank < shown + period / 2) ||
+          (slot != slots && grid->first_after(deadline(slot + 1) + lead) == vblank)) {
+        return VBlankDrop::Surplus;
       }
-      if (!admit(deadline(slot))) {
-        continue;
+      const uint64_t latch = vblank - lead;
+      const uint64_t now = gfx::presentation::now_nanos();
+      if (now + period / 8 > latch) {
+        return VBlankDrop::Late;
+      }
+      at = latch - period + period / 10;
+      at = at > now ? at : 0;
+      return VBlankDrop::None;
+    };
+    bool groupPresented = false;
+    const auto note_present = [&] {
+      gfx::presentation::note_vblank_present(*grid, lastPresentCallNanos);
+      groupPresented = groupPresented || lastPresentCallNanos != 0;
+    };
+    for (uint32_t slot = 0; slot < slots; ++slot) {
+      uint64_t presentAt = deadline(slot);
+      if (grid) {
+        if (const auto drop = vblank_present(slot, presentAt); drop != VBlankDrop::None) {
+          gfx::presentation::record_skipped_slot(drop == VBlankDrop::Surplus);
+          continue;
+        }
+      } else {
+        // A slot that would only show after the next one is due adds latency without motion.
+        if (const uint64_t next = deadline(slot + 1); next != 0 && gfx::presentation::now_nanos() >= next) {
+          gfx::presentation::record_skipped_slot(false);
+          continue;
+        }
+        if (!admit(deadline(slot))) {
+          gfx::presentation::record_skipped_slot(true);
+          continue;
+        }
       }
       const wgpu::CommandEncoderDescriptor slotDescriptor{.label = "Interpolated frame encoder"};
       auto slotEncoder = g_device.CreateCommandEncoder(&slotDescriptor);
       replay.encode(slotEncoder, slot);
-      gfx::presentation::wait_until(deadline(slot));
-      present(slotEncoder, false, true);
+      present(slotEncoder, false, true, presentAt, false, deadline(slot));
+      if (grid) {
+        note_present();
+      }
     }
-    gfx::presentation::wait_until(deadline(slots));
-    present(encoder, true, admit(deadline(slots)));
+    // Without interpolation the native frame holds a steady phase on the retrace grid. A frame that
+    // lost its slots while interpolation is on keeps presenting as soon as it is ready.
+    const bool steadyNative = slots == 0 && gx::frame_interpolation_fps() == 0 && schedule.intervalNanos != 0;
+    if (grid) {
+      uint64_t presentAt = 0;
+      // A frame with nothing on screen yet shows its native image at once, so lateness never blanks it.
+      bool show = vblank_present(slots, presentAt) == VBlankDrop::None;
+      if (!show && !groupPresented) {
+        show = true;
+        presentAt = 0;
+      }
+      present(encoder, true, show, presentAt, false, deadline(slots));
+      if (show) {
+        note_present();
+      }
+    } else {
+      const uint64_t nativeDeadline =
+          slots != 0 ? deadline(slots) : (steadyNative ? gfx::presentation::native_present_deadline(schedule) : 0);
+      present(encoder, true, admit(nativeDeadline), nativeDeadline, steadyNative, nativeDeadline);
+    }
 
     for (auto& callback : afterSubmitCallbacks) {
       if (callback) {
@@ -814,7 +924,8 @@ bool aurora_begin_frame_gx() { return aurora::begin_frame_gx(); }
 
 AuroraImguiFrame* aurora_end_frame_window() {
 #ifdef AURORA_ENABLE_GX
-  return new AuroraImguiFrame{aurora::imgui::freeze()};
+  auto drawData = aurora::imgui::freeze();
+  return drawData ? new AuroraImguiFrame{std::move(drawData)} : nullptr;
 #else
   return nullptr;
 #endif

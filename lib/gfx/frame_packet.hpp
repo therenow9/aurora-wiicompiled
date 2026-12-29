@@ -118,6 +118,8 @@ struct RenderPass {
   std::vector<tex_palette_conv::ConvRequest> paletteConvs;
 
   RenderTargetLayout target_layout() const noexcept;
+  // target_layout() without the key, which is the costly part to compute.
+  RenderTargetLayout unkeyed_target_layout() const noexcept;
   bool has_consumer() const { return resolveTarget || snapshotColorDst || snapshotDepthDst || snapshotNormalDst; }
   bool has_content() const {
     if (hasDraws || clearDepth) {
@@ -144,7 +146,22 @@ inline void finalize_render_target_layout(RenderTargetLayout& layout) noexcept {
   layout.key = hasher.digest();
 }
 
-inline RenderTargetLayout RenderPass::target_layout() const noexcept {
+inline bool same_render_targets(const RenderTargetLayout& a, const RenderTargetLayout& b) noexcept {
+  if (a.colorAttachmentCount != b.colorAttachmentCount || a.depthStencilFormat != b.depthStencilFormat ||
+      a.sampleCount != b.sampleCount) {
+    return false;
+  }
+  for (uint32_t i = 0; i < a.colorAttachmentCount; ++i) {
+    const auto& x = a.colorAttachments[i];
+    const auto& y = b.colorAttachments[i];
+    if (x.semantic != y.semantic || x.format != y.format || x.width != y.width || x.height != y.height) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline RenderTargetLayout RenderPass::unkeyed_target_layout() const noexcept {
   RenderTargetLayout layout{
       .colorAttachmentCount = colorAttachmentCount,
       .depthStencilFormat = hasDepth || hasStencil ? depthStencilFormat : wgpu::TextureFormat::Undefined,
@@ -158,6 +175,11 @@ inline RenderTargetLayout RenderPass::target_layout() const noexcept {
         .height = colorAttachments[i].size.height,
     };
   }
+  return layout;
+}
+
+inline RenderTargetLayout RenderPass::target_layout() const noexcept {
+  auto layout = unkeyed_target_layout();
   finalize_render_target_layout(layout);
   return layout;
 }
@@ -193,6 +215,8 @@ struct FrameOp {
   EncoderTask* encoderTask = nullptr;
   ReadbackTask* readbackTask = nullptr;
   StagingHighWater highWater;
+  // Uploads queued after the previous op, the first being upload number textureUploadBase of the frame.
+  size_t textureUploadBase = 0;
   std::vector<const TextureUpload*> textureUploads;
 };
 
@@ -212,6 +236,7 @@ struct FramePacket {
   ByteBuffer uniforms;
   ByteBuffer indices;
   ByteBuffer storage;
+  uint32_t storageBase = 0;
   ByteBuffer textureUpload;
   wgpu::CommandEncoder encoder;
   std::vector<AfterSubmitCallback> afterSubmitCallbacks;

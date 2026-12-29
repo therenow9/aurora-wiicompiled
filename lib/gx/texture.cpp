@@ -51,10 +51,20 @@ struct SourceStamp {
   XXH128_hash_t digest{};
   uint64_t generation = AURORA_GUEST_WRITE_UNTRACKED;
   bool valid = false;
+  bool generationOnly = false;
+};
+
+// What source_unchanged learned when it had to hash, so a miss can reuse the digest.
+struct SourceProbe {
+  XXH128_hash_t digest{};
+  uint64_t generation = AURORA_GUEST_WRITE_UNTRACKED;
+  bool hashed = false;
 };
 
 struct CachedTextureEntry {
   gfx::TextureHandle handle;
+  // handle->contentVersion when stored; a streaming texture rewritten since then no longer holds this entry's bytes.
+  u32 contentVersion = 0;
   u32 texDataVersion = 0;
   u32 tlutObjId = 0;
   u32 tlutDataVersion = 0;
@@ -103,6 +113,32 @@ struct TextureContentKey {
   }
 };
 
+struct StreamingSourceKey {
+  const void* data = nullptr;
+  u32 width = 0;
+  u32 height = 0;
+  u32 format = 0;
+  u32 mipCount = 0;
+
+  bool operator==(const StreamingSourceKey& rhs) const = default;
+  template <typename H>
+  friend H AbslHashValue(H h, const StreamingSourceKey& key) {
+    return H::combine(std::move(h), key.data, key.width, key.height, key.format, key.mipCount);
+  }
+};
+
+// Change history of one non-palette static source. Once its bytes keep changing it owns `handle`, which is never
+// shared through the content cache, so it can be rewritten in place.
+struct StreamingSource {
+  XXH128_hash_t digest{};
+  uint64_t lastChangeFrame = 0;
+  uint32_t changeStreak = 0;
+  uint64_t lastUsedFrame = 0;
+  gfx::TextureHandle handle;
+  std::optional<XXH128_hash_t> handleDigest;
+  uint64_t handleGeneration = AURORA_GUEST_WRITE_UNTRACKED;
+};
+
 constexpr size_t SourceKeyCacheMaxEntries = 16384;
 
 struct SourceKeyCacheEntry {
@@ -128,6 +164,7 @@ absl::flat_hash_map<u32, CachedTextureEntry> s_textureObjectCaches;
 absl::flat_hash_map<u32, TlutObjectCache> s_tlutObjectCaches;
 absl::flat_hash_map<SourceKeyCacheKey, SourceKeyCacheEntry> s_sourceKeyCache;
 absl::flat_hash_map<uint64_t, absl::flat_hash_set<u32>> s_replacementUsers;
+absl::flat_hash_map<StreamingSourceKey, StreamingSource> s_streamingSources;
 TextureStats s_stats;
 gfx::LruCache<TextureContentKey, gfx::TextureHandle> s_contentCache{
     {.bytes = texture::ContentCacheBudgetBytes},
@@ -156,6 +193,7 @@ constexpr uint32_t div_ceil(uint32_t value, uint32_t divisor) noexcept { return 
 void do_clear_static_texture_cache() noexcept {
   s_textureObjectCaches.clear();
   s_replacementUsers.clear();
+  s_streamingSources.clear();
   for (auto& [_, cache] : s_tlutObjectCaches) {
     cache.staticTextureUsers.clear();
   }
@@ -218,7 +256,7 @@ SourceStamp make_stamp(const XXH128_hash_t& digest, uint64_t generation) noexcep
 }
 
 // A stamp whose write generation is unchanged skips the digest; untracked sources are always re-hashed.
-bool source_unchanged(const void* data, size_t size, SourceStamp& stamp) noexcept {
+bool source_unchanged(const void* data, size_t size, SourceStamp& stamp, SourceProbe* probe = nullptr) noexcept {
   if (!stamp.valid) {
     return true;
   }
@@ -226,8 +264,14 @@ bool source_unchanged(const void* data, size_t size, SourceStamp& stamp) noexcep
   if (generation != AURORA_GUEST_WRITE_UNTRACKED && generation == stamp.generation) {
     return true;
   }
+  if (stamp.generationOnly) {
+    return false;
+  }
   const XXH128_hash_t digest = XXH3_128bits(data, size);
   s_stats.hashedBytes += size;
+  if (probe != nullptr) {
+    *probe = {.digest = digest, .generation = generation, .hashed = true};
+  }
   if (!XXH128_isEqual(digest, stamp.digest)) {
     return false;
   }
@@ -235,12 +279,13 @@ bool source_unchanged(const void* data, size_t size, SourceStamp& stamp) noexcep
   return true;
 }
 
-bool validate_texture_entry(CachedTextureEntry& entry, const GXTexObj_& obj, const GXTlutObj_* tlut) noexcept {
+bool validate_texture_entry(CachedTextureEntry& entry, const GXTexObj_& obj, const GXTlutObj_* tlut,
+                            SourceProbe* textureProbe = nullptr) noexcept {
   if (entry.validationRevision == s_validationRevision) {
     return true;
   }
   const size_t textureBytes = texture::texture_source_size(obj.format(), obj.width(), obj.height(), obj.mip_count());
-  if (!source_unchanged(obj.data, textureBytes, entry.texture)) {
+  if (!source_unchanged(obj.data, textureBytes, entry.texture, textureProbe)) {
     return false;
   }
   if (tlut != nullptr && !source_unchanged(tlut->data, texture::tlut_source_size(tlut->numEntries), entry.tlut)) {
@@ -263,6 +308,7 @@ void store_cached_texture(const GXTexObj_& obj, gfx::TextureHandle handle, u32 t
   }
 
   entry.handle = std::move(handle);
+  entry.contentVersion = entry.handle ? entry.handle->contentVersion : 0;
   entry.texDataVersion = obj.texDataVersion;
   entry.tlutObjId = tlutObjId;
   entry.tlutDataVersion = tlutDataVersion;
@@ -328,20 +374,24 @@ struct TextureKeys {
   std::optional<aurora::texture::TextureSourceKey> sourceKey;
 };
 
-TextureKeys hash_texture_source(const GXTexObj_& obj, const GXTlutObj_* tlut, bool buildSourceKey) {
+// `textureProbe`: a digest of these exact texture bytes that validation already computed, if any.
+TextureKeys hash_texture_source(const GXTexObj_& obj, const GXTlutObj_* tlut, bool buildSourceKey,
+                                const SourceProbe& textureProbe = {}) {
   ZoneScoped;
   const size_t textureBytes = texture::texture_source_size(obj.format(), obj.width(), obj.height(), obj.mip_count());
   CHECK(obj.has_data() && textureBytes != 0, "invalid texture source for content hash");
 
   TextureKeys keys;
   keys.contentKey = {
-      .textureHash = XXH3_128bits(obj.data, textureBytes),
+      .textureHash = textureProbe.hashed ? textureProbe.digest : XXH3_128bits(obj.data, textureBytes),
       .width = obj.width(),
       .height = obj.height(),
       .format = obj.format(),
       .mipCount = obj.mip_count(),
   };
-  s_stats.hashedBytes += textureBytes;
+  if (!textureProbe.hashed) {
+    s_stats.hashedBytes += textureBytes;
+  }
 
   uint32_t minTlutIndex = UINT32_MAX;
   uint32_t maxTlutIndex = 0;
@@ -544,6 +594,22 @@ void sweep_object_caches() {
     }
   }
 
+  for (auto it = s_streamingSources.begin(); it != s_streamingSources.end();) {
+    auto& source = it->second;
+    if (source.handle && source.handle->lastSampledFrame != UINT64_MAX) {
+      source.lastUsedFrame = std::max(source.lastUsedFrame, source.handle->lastSampledFrame);
+    }
+    const uint64_t idle = s_frameCount > source.lastUsedFrame ? s_frameCount - source.lastUsedFrame : 0;
+    if (source.handle && idle > texture::StreamingIdleFrames) {
+      source.handle.reset();
+    }
+    if (!source.handle && expired(source.lastUsedFrame)) {
+      s_streamingSources.erase(it++);
+    } else {
+      ++it;
+    }
+  }
+
   for (auto cacheIt = s_tlutObjectCaches.begin(); cacheIt != s_tlutObjectCaches.end();) {
     auto& cache = cacheIt->second;
     for (auto it = cache.dynamicPaletteTextures.begin(); it != cache.dynamicPaletteTextures.end();) {
@@ -572,6 +638,101 @@ bool use_replacement(std::optional<gfx::texture_replacement::ReplacementResult> 
     ++s_stats.replacementHits;
   }
   return true;
+}
+
+gfx::TextureHandle new_static_source_texture(const GXTexObj_& obj, const TextureKeys& keys) {
+#if DEBUG
+  const auto name = gfx::texture_replacement::build_texture_replacement_name(*keys.sourceKey);
+  const auto nameStr = name.c_str();
+#else
+  const auto nameStr = "GX Static Texture";
+#endif
+  const size_t sourceBytes = texture::texture_source_size(obj.format(), obj.width(), obj.height(), obj.mip_count());
+  auto handle = gfx::new_static_texture_2d(obj.width(), obj.height(), obj.mip_count(), obj.format(),
+                                           {static_cast<const uint8_t*>(obj.data), sourceBytes}, false, nameStr);
+  ++s_stats.misses;
+  s_stats.uploadBytes += texture_handle_size(handle);
+  return handle;
+}
+
+StreamingSourceKey streaming_key(const GXTexObj_& obj) {
+  return {
+      .data = obj.data,
+      .width = obj.width(),
+      .height = obj.height(),
+      .format = obj.format(),
+      .mipCount = obj.mip_count(),
+  };
+}
+
+void rewrite_stream(StreamingSource& source, const GXTexObj_& obj, uint64_t generation,
+                    std::optional<XXH128_hash_t> digest) {
+  const size_t sourceBytes = texture::texture_source_size(obj.format(), obj.width(), obj.height(), obj.mip_count());
+  gfx::write_texture(*source.handle, {static_cast<const uint8_t*>(obj.data), sourceBytes});
+  ++source.handle->contentVersion;
+  source.handleDigest = digest;
+  source.handleGeneration = generation;
+  ++s_stats.streamingUpdates;
+  s_stats.uploadBytes += texture_handle_size(source.handle);
+}
+
+gfx::TextureHandle resolve_tracked_stream(const GXTexObj_& obj, uint64_t generation) {
+  const auto it = s_streamingSources.find(streaming_key(obj));
+  if (it == s_streamingSources.end() || !it->second.handle) {
+    return {};
+  }
+  auto& source = it->second;
+  if (source.handleGeneration == generation) {
+    ++s_stats.streamingHits;
+  } else if (source.handle->lastSampledFrame != s_frameCount) {
+    rewrite_stream(source, obj, generation, std::nullopt);
+  } else {
+    return {};
+  }
+  source.lastUsedFrame = s_frameCount;
+  return source.handle;
+}
+
+// Content for a non-palette, non-replaced static source that missed the object cache. Draws recorded earlier in
+// this frame see an in-place rewrite (its upload is encoded ahead of their pass), so a streaming texture already
+// sampled this frame is replaced by a fresh one instead; earlier frames' draws are unaffected.
+gfx::TextureHandle resolve_streaming_source(const GXTexObj_& obj, const TextureKeys& keys, uint64_t generation) {
+  const TextureContentKey& contentKey = keys.contentKey;
+  const XXH128_hash_t& digest = contentKey.textureHash;
+  auto [it, inserted] = s_streamingSources.try_emplace(streaming_key(obj));
+  auto& source = it->second;
+  source.lastUsedFrame = s_frameCount;
+  if (inserted) {
+    source.digest = digest;
+  } else if (!XXH128_isEqual(source.digest, digest)) {
+    const bool recent =
+        source.changeStreak != 0 && s_frameCount - source.lastChangeFrame <= texture::StreamingChangeWindowFrames;
+    source.changeStreak = recent ? source.changeStreak + 1 : 1;
+    source.lastChangeFrame = s_frameCount;
+    source.digest = digest;
+  }
+
+  if (source.handle && source.handleDigest && XXH128_isEqual(*source.handleDigest, digest)) {
+    source.handleGeneration = generation;
+    ++s_stats.streamingHits;
+    return source.handle;
+  }
+  if (auto handle = find_content_texture(contentKey)) {
+    return handle;
+  }
+  if (source.handle && source.handle->lastSampledFrame != s_frameCount) {
+    rewrite_stream(source, obj, generation, digest);
+    return source.handle;
+  }
+  if (source.handle || source.changeStreak >= 2) {
+    source.handle = new_static_source_texture(obj, keys);
+    source.handleDigest = digest;
+    source.handleGeneration = generation;
+    return source.handle;
+  }
+  auto handle = new_static_source_texture(obj, keys);
+  cache_content_texture(contentKey, handle);
+  return handle;
 }
 } // namespace
 
@@ -698,11 +859,12 @@ void invalidate_replacement(uint64_t replacementId) noexcept {
 gfx::TextureHandle resolve_static_texture(const GXTexObj_& obj) {
   ZoneScoped;
 
+  SourceProbe probe;
   if (obj.texObjId != 0) {
     if (const auto it = s_textureObjectCaches.find(obj.texObjId); it != s_textureObjectCaches.end()) {
       auto& entry = it->second;
       if (entry.handle && entry.texDataVersion == obj.texDataVersion && entry.tlutObjId == 0 &&
-          validate_texture_entry(entry, obj, nullptr)) {
+          entry.handle->contentVersion == entry.contentVersion && validate_texture_entry(entry, obj, nullptr, &probe)) {
         entry.lastUsedFrame = s_frameCount;
         ++s_stats.objectHits;
         return entry.handle;
@@ -711,40 +873,50 @@ gfx::TextureHandle resolve_static_texture(const GXTexObj_& obj) {
   }
 
   const size_t textureBytes = texture_source_size(obj.format(), obj.width(), obj.height(), obj.mip_count());
-  const uint64_t textureGeneration = source_generation(obj.data, textureBytes);
+  // A reused digest must be stamped with the generation sampled before it was hashed.
+  const uint64_t textureGeneration = probe.hashed ? probe.generation : source_generation(obj.data, textureBytes);
   gfx::TextureHandle handle;
   uint64_t replacementId = 0;
   std::optional<TextureKeys> keys;
+  bool trackedI8 = false;
   if (!use_replacement(gfx::texture_replacement::find_pointer_replacement(obj), handle, replacementId)) {
-    const bool buildSourceKey = gfx::texture_replacement::should_build_source_key() || BuildSourceKeyForDebug;
-    keys = hash_texture_source(obj, nullptr, buildSourceKey);
-    if (keys->sourceKey.has_value()) {
-      use_replacement(gfx::texture_replacement::find_source_replacement(obj, *keys->sourceKey), handle, replacementId);
+    const bool needsSourceKey = gfx::texture_replacement::should_build_source_key();
+    trackedI8 = !needsSourceKey && obj.format() == GX_TF_I8 && obj.mip_count() == 1 &&
+                textureGeneration != AURORA_GUEST_WRITE_UNTRACKED;
+    if (trackedI8) {
+      handle = resolve_tracked_stream(obj, textureGeneration);
+    }
+    if (!handle) {
+      keys = hash_texture_source(obj, nullptr, needsSourceKey || BuildSourceKeyForDebug, probe);
+      if (keys->sourceKey.has_value()) {
+        use_replacement(gfx::texture_replacement::find_source_replacement(obj, *keys->sourceKey), handle, replacementId);
+      }
     }
   }
   if (!handle) {
     if (!keys.has_value()) {
-      keys = hash_texture_source(obj, nullptr, BuildSourceKeyForDebug);
+      keys = hash_texture_source(obj, nullptr, BuildSourceKeyForDebug, probe);
     }
-    handle = find_content_texture(keys->contentKey);
-    if (!handle) {
-#if DEBUG
-      const auto name = gfx::texture_replacement::build_texture_replacement_name(*keys->sourceKey);
-      const auto nameStr = name.c_str();
-#else
-      const auto nameStr = "GX Static Texture";
-#endif
-      const size_t sourceBytes = texture_source_size(obj.format(), obj.width(), obj.height(), obj.mip_count());
-      handle = gfx::new_static_texture_2d(obj.width(), obj.height(), obj.mip_count(), obj.format(),
-                                          {static_cast<const uint8_t*>(obj.data), sourceBytes}, false, nameStr);
-      ++s_stats.misses;
-      s_stats.uploadBytes += texture_handle_size(handle);
-      cache_content_texture(std::move(keys->contentKey), handle);
+    // A pending replacement keeps the shared vanilla texture; only unreplaced sources may stream.
+    if (replacementId == 0) {
+      handle = resolve_streaming_source(obj, *keys, textureGeneration);
+    } else {
+      handle = find_content_texture(keys->contentKey);
+      if (!handle) {
+        handle = new_static_source_texture(obj, *keys);
+        cache_content_texture(keys->contentKey, handle);
+      }
     }
   }
   if (!obj.no_cache()) {
-    const SourceStamp textureStamp =
+    SourceStamp textureStamp =
         keys.has_value() ? make_stamp(keys->contentKey.textureHash, textureGeneration) : SourceStamp{};
+    if (trackedI8 && !keys) {
+      textureStamp = {.generation = textureGeneration, .valid = true, .generationOnly = true};
+    } else if (trackedI8) {
+      const auto it = s_streamingSources.find(streaming_key(obj));
+      textureStamp.generationOnly = it != s_streamingSources.end() && it->second.handle == handle;
+    }
     store_cached_texture(obj, handle, 0, 0, replacementId, textureStamp);
   }
   return handle;
@@ -753,11 +925,12 @@ gfx::TextureHandle resolve_static_texture(const GXTexObj_& obj) {
 gfx::TextureHandle resolve_static_palette_texture(const GXTexObj_& obj, const GXTlutObj_& tlut) {
   ZoneScoped;
 
+  SourceProbe probe;
   if (obj.texObjId != 0) {
     if (const auto it = s_textureObjectCaches.find(obj.texObjId); it != s_textureObjectCaches.end()) {
       auto& entry = it->second;
       if (entry.handle && entry.texDataVersion == obj.texDataVersion && entry.tlutObjId == tlut.tlutObjId &&
-          entry.tlutDataVersion == tlut.tlutDataVersion && validate_texture_entry(entry, obj, &tlut)) {
+          entry.tlutDataVersion == tlut.tlutDataVersion && validate_texture_entry(entry, obj, &tlut, &probe)) {
         entry.lastUsedFrame = s_frameCount;
         if (auto tlutIt = s_tlutObjectCaches.find(tlut.tlutObjId); tlutIt != s_tlutObjectCaches.end()) {
           tlutIt->second.lastUsedFrame = s_frameCount;
@@ -768,21 +941,23 @@ gfx::TextureHandle resolve_static_palette_texture(const GXTexObj_& obj, const GX
     }
   }
 
-  const uint64_t textureGeneration = source_generation(
-      obj.data, texture_source_size(obj.format(), obj.width(), obj.height(), obj.mip_count()));
+  const uint64_t textureGeneration =
+      probe.hashed ? probe.generation
+                   : source_generation(obj.data,
+                                       texture_source_size(obj.format(), obj.width(), obj.height(), obj.mip_count()));
   const uint64_t tlutGeneration = source_generation(tlut.data, tlut_source_size(tlut.numEntries));
   gfx::TextureHandle handle;
   uint64_t replacementId = 0;
   std::optional<TextureKeys> keys;
   if (!use_replacement(gfx::texture_replacement::find_pointer_replacement(obj), handle, replacementId)) {
-    keys = hash_texture_source(obj, &tlut, gfx::texture_replacement::should_build_source_key());
+    keys = hash_texture_source(obj, &tlut, gfx::texture_replacement::should_build_source_key(), probe);
     if (keys->sourceKey.has_value()) {
       use_replacement(gfx::texture_replacement::find_source_replacement(obj, *keys->sourceKey), handle, replacementId);
     }
   }
   if (!handle) {
     if (!keys.has_value()) {
-      keys = hash_texture_source(obj, &tlut, false);
+      keys = hash_texture_source(obj, &tlut, false, probe);
     }
     handle = find_content_texture(keys->contentKey);
     if (!handle) {
@@ -824,6 +999,8 @@ void end_frame() noexcept {
   TracyPlot("aurora: textureHashedBytes", static_cast<int64_t>(s_stats.hashedBytes));
   TracyPlot("aurora: textureObjectHits", static_cast<int64_t>(s_stats.objectHits));
   TracyPlot("aurora: textureContentHits", static_cast<int64_t>(s_stats.contentHits));
+  TracyPlot("aurora: textureStreamingUpdates", static_cast<int64_t>(s_stats.streamingUpdates));
+  TracyPlot("aurora: textureStreamingHits", static_cast<int64_t>(s_stats.streamingHits));
   TracyPlot("aurora: textureCacheBytes", static_cast<int64_t>(s_contentCache.cached_bytes()));
   TracyPlot("aurora: textureCacheEntries", static_cast<int64_t>(s_contentCache.cached_count()));
   TracyPlot("aurora: copyTextureCacheBytes", static_cast<int64_t>(s_stats.copyCacheBytes));
@@ -854,6 +1031,7 @@ void shutdown() noexcept {
   s_textureObjectCaches.clear();
   s_tlutObjectCaches.clear();
   s_replacementUsers.clear();
+  s_streamingSources.clear();
   s_contentCache.clear();
   s_sourceKeyCache.clear();
   s_contentCache.set_budget(ContentCacheBudgetBytes);
@@ -942,6 +1120,11 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
     if (textureBind.generation == s_bindGeneration && obj.texObjId != 0 &&
         obj.texObjId == textureBind.texObj.texObjId && obj.texDataVersion == textureBind.texObj.texDataVersion) {
       touch_bound_texture(obj);
+      // Every draw of a frame binds textures resolved here first (fifo::end_frame clears the draw cache), so this
+      // marks everything a streaming rewrite later in the frame must not touch.
+      if (textureBind.ref) {
+        textureBind.ref->lastSampledFrame = s_frameCount;
+      }
       continue;
     }
 
@@ -968,6 +1151,9 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
 
     obj.mFormat = resolved_format_for_handle(handle);
     textureBind = gfx::TextureBind{obj, std::move(handle), s_bindGeneration};
+    if (textureBind.ref) {
+      textureBind.ref->lastSampledFrame = s_frameCount;
+    }
   }
 }
 } // namespace aurora::gx

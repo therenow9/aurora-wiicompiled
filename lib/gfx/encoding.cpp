@@ -113,6 +113,9 @@ void execute_encoder_task(wgpu::CommandEncoder& cmd, FramePacket& frame, const E
 void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, RenderPass& passInfo) {
   ZoneScoped;
   g_currentPipeline = nullptr;
+  gx::reset_encode_state();
+  // Renderers skip state their previous draw set, so switching renderers forgets it.
+  DrawEncoder lastEncoder = nullptr;
   const RequireReadyPipelinesScope requireReady{passInfo.requireReadyPipelines};
 #ifdef AURORA_GFX_DEBUG_GROUPS
   std::vector<std::string> lastDebugGroupStack;
@@ -161,12 +164,18 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
     case CommandType::Draw: {
       auto& draw = cmd.data.draw;
       if (draw.encoder != nullptr) {
+        if (draw.encoder != lastEncoder) {
+          gx::reset_encode_state();
+          lastEncoder = draw.encoder;
+        }
         draw.encoder(draw.payload.data(), pass, passInfo);
       }
     } break;
     case CommandType::CustomDraw: {
       render_custom_draw(cmd.data.customDraw, pass, passInfo);
       g_currentPipeline = nullptr;
+      gx::reset_encode_state();
+      lastEncoder = nullptr;
       pass.SetBindGroup(0, resources().staticBindGroup);
       pass.SetBindGroup(2, gx::g_emptyTextureBindGroup);
       if (hasViewport) {
@@ -189,6 +198,8 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
     pass.PopDebugGroup();
   }
 #endif
+  // Releases the cached pipeline references along with the pass.
+  gx::reset_encode_state();
 }
 
 void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo, uint32_t passIndex) {
@@ -352,13 +363,14 @@ constexpr uint64_t TextureUploadStagingOffset = StorageStagingOffset + StorageBu
 constexpr uint32_t align_down_copy_offset(uint32_t value) noexcept { return value & ~3u; }
 
 void copy_staging_buffer_range(wgpu::CommandEncoder& cmd, const FramePacket& frame, uint32_t& copied,
-                               uint32_t highWater, uint64_t stagingOffset, const wgpu::Buffer& dst) {
+                               uint32_t highWater, uint64_t stagingOffset, const wgpu::Buffer& dst,
+                               uint32_t dstBase = 0) {
   if (highWater <= copied) {
     return;
   }
   const uint32_t copyStart = align_down_copy_offset(copied);
   const uint32_t copyEnd = AURORA_ALIGN(highWater, 4);
-  cmd.CopyBufferToBuffer(staging_buffer(frame.stagingBuffer), stagingOffset + copyStart, dst, copyStart,
+  cmd.CopyBufferToBuffer(staging_buffer(frame.stagingBuffer), stagingOffset + copyStart, dst, dstBase + copyStart,
                          copyEnd - copyStart);
   copied = highWater;
 }
@@ -370,7 +382,7 @@ bool needs_staging_copy(const FramePacket& frame, const FrameOp& op) {
     return true;
   }
   if constexpr (UseTextureBuffer) {
-    return op.textureUploads.size() > frame.copied.textureUploadCount;
+    return op.highWater.textureUploadCount > frame.copied.textureUploadCount;
   }
   return false;
 }
@@ -387,11 +399,14 @@ void copy_staging_to_high_water(wgpu::CommandEncoder& cmd, FramePacket& frame, c
                             res.uniformBuffer);
   copy_staging_buffer_range(cmd, frame, frame.copied.indices, highWater.indices, IndexStagingOffset, res.indexBuffer);
   copy_staging_buffer_range(cmd, frame, frame.copied.storage, highWater.storage, StorageStagingOffset,
-                            res.storageBuffer);
+                            res.storageBuffer, frame.storageBase);
 
   if constexpr (UseTextureBuffer) {
-    for (size_t i = frame.copied.textureUploadCount; i < op.textureUploads.size(); ++i) {
-      const auto& item = *op.textureUploads[i];
+    AURORA_ASSERT(frame.copied.textureUploadCount >= op.textureUploadBase &&
+                      op.highWater.textureUploadCount - op.textureUploadBase == op.textureUploads.size(),
+                  "texture uploads {} to {} were not captured", frame.copied.textureUploadCount, op.textureUploadBase);
+    for (size_t i = frame.copied.textureUploadCount; i < op.highWater.textureUploadCount; ++i) {
+      const auto& item = *op.textureUploads[i - op.textureUploadBase];
       const wgpu::TexelCopyBufferInfo buf{
           .layout =
               wgpu::TexelCopyBufferLayout{
@@ -404,7 +419,7 @@ void copy_staging_to_high_water(wgpu::CommandEncoder& cmd, FramePacket& frame, c
       cmd.CopyBufferToTexture(&buf, &item.tex, &item.size);
     }
     frame.copied.textureUpload = highWater.textureUpload;
-    frame.copied.textureUploadCount = op.textureUploads.size();
+    frame.copied.textureUploadCount = op.highWater.textureUploadCount;
   }
 }
 } // namespace
@@ -416,7 +431,7 @@ void encode_full_staging_copy(wgpu::CommandEncoder& cmd, FramePacket& frame) {
   if (frame.ops.empty()) {
     return;
   }
-  FrameOp op = frame.ops.back();
+  FrameOp op;
   op.highWater = {
       .verts = static_cast<uint32_t>(frame.verts.size()),
       .uniforms = static_cast<uint32_t>(frame.uniforms.size()),
@@ -425,7 +440,7 @@ void encode_full_staging_copy(wgpu::CommandEncoder& cmd, FramePacket& frame) {
       .textureUpload = static_cast<uint32_t>(frame.textureUpload.size()),
       .textureUploadCount = frame.textureUploads.size(),
   };
-  op.textureUploads.clear();
+  op.textureUploads.reserve(frame.textureUploads.size());
   for (const auto& upload : frame.textureUploads) {
     op.textureUploads.push_back(&upload);
   }

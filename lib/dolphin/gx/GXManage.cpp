@@ -387,6 +387,7 @@ void __GXSetVCD() {
   u32 reg = (nCols) | (nNrm << 2) | (nTex << 4);
   GX_WRITE_XF_REG(8, reg);
   __gx->bpSent = 0;
+  __GXRecordVtxDesc();
 
   // Calculate vertex data limit for flush prim
   if (__gx->vNum != 0) {
@@ -429,6 +430,7 @@ void __GXSetVAT() {
       GX_WRITE_SOME_REG4(8, i | 0x70, __gx->vatA[i], i - 12);
       GX_WRITE_SOME_REG4(8, i | 0x80, __gx->vatB[i], i - 12);
       GX_WRITE_SOME_REG4(8, i | 0x90, __gx->vatC[i], i - 12);
+      __GXRecordVtxAttrFmt(i);
     }
   }
   __gx->dirtyVAT = 0;
@@ -498,7 +500,9 @@ void __GXSetSUTexRegs() {
     } else {
       coord = GET_REG_FIELD(*ptref, 3, 3);
     }
-    if (tmap != 0xFF && !(__gx->tcsManEnab & (1 << coord)) && (__gx->texmapValid & (1u << i))) {
+    // GXSetTevOrder stores the map ID unclamped. Real hardware reads garbage past tImage0 for an
+    // out-of-range ID; here that read would leave the process, so such stages are skipped.
+    if (tmap < GX_MAX_TEXMAP && !(__gx->tcsManEnab & (1 << coord)) && (__gx->texmapValid & (1u << i))) {
       __SetSURegs(tmap, coord);
     }
   }

@@ -9,6 +9,14 @@
 
 #include <tracy/Tracy.hpp>
 
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define AURORA_TEXTURE_CONVERT_SSE2 1
+#elif defined(__ARM_NEON) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define AURORA_TEXTURE_CONVERT_NEON 1
+#endif
+
 namespace aurora::gfx {
 static Module Log("aurora::gfx");
 
@@ -237,6 +245,110 @@ struct TextureDecoderI8 {
     target[x].a = intensity;
   }
 };
+
+// Writes `count` I8 texels as RGBA8 (each byte repeated four times).
+static void ExpandI8Row(uint8_t* dst, const uint8_t* src, uint32_t count) {
+#if defined(AURORA_TEXTURE_CONVERT_SSE2)
+  if (count == 8) {
+    const __m128i texels = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src));
+    const __m128i pairs = _mm_unpacklo_epi8(texels, texels);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm_unpacklo_epi16(pairs, pairs));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 16), _mm_unpackhi_epi16(pairs, pairs));
+    return;
+  }
+#elif defined(AURORA_TEXTURE_CONVERT_NEON)
+  if (count == 8) {
+    const uint8x8_t texels = vld1_u8(src);
+    const uint8x8x4_t rgba{{texels, texels, texels, texels}};
+    vst4_u8(dst, rgba);
+    return;
+  }
+#endif
+  for (uint32_t x = 0; x < count; ++x) {
+    std::memset(dst + x * 4, src[x], 4);
+  }
+}
+
+// GX_TF_I8 detiling with the traversal of DecodeTiled<TextureDecoderI8>: 8x4 tiles of 32 bytes, where partial
+// tiles at the right and bottom edges still consume a whole tile of source. Rgba selects RGBA8 output, otherwise
+// one byte per texel (R8). Writes one level with rows `rowPitch` bytes apart and returns the next level's source.
+constexpr uint32_t I8BlockWidth = 8;
+constexpr uint32_t I8BlockHeight = 4;
+
+template <bool Rgba>
+static const uint8_t* DecodeTiledI8Level(uint32_t w, uint32_t h, const uint8_t* in, uint8_t* dst, size_t rowPitch) {
+  constexpr size_t TexelBytes = Rgba ? 4 : 1;
+  const uint32_t bwidth = (w + (I8BlockWidth - 1)) / I8BlockWidth;
+  const uint32_t bheight = (h + (I8BlockHeight - 1)) / I8BlockHeight;
+  for (uint32_t by = 0; by < bheight; ++by) {
+    const uint32_t baseY = by * I8BlockHeight;
+    const uint32_t numRows = std::min(h - baseY, I8BlockHeight);
+    uint32_t bx = 0;
+    if constexpr (!Rgba) {
+      // Interleave two adjacent tiles into four complete 16-byte rows.
+      if (numRows == I8BlockHeight) {
+        for (; bx + 2 <= w / I8BlockWidth; bx += 2, in += 64) {
+          auto* out = dst + static_cast<size_t>(baseY) * rowPitch + bx * I8BlockWidth;
+#if defined(AURORA_TEXTURE_CONVERT_SSE2)
+          for (size_t y = 0; y < 4; y += 2) {
+            const auto a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + y * 8));
+            const auto b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + y * 8 + 32));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + y * rowPitch), _mm_unpacklo_epi64(a, b));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + (y + 1) * rowPitch), _mm_unpackhi_epi64(a, b));
+          }
+#elif defined(AURORA_TEXTURE_CONVERT_NEON)
+          for (size_t y = 0; y < 4; ++y) {
+            vst1q_u8(out + y * rowPitch, vcombine_u8(vld1_u8(in + y * 8), vld1_u8(in + y * 8 + 32)));
+          }
+#else
+          for (size_t y = 0; y < 4; ++y) {
+            std::memcpy(out + y * rowPitch, in + y * 8, 8);
+            std::memcpy(out + y * rowPitch + 8, in + y * 8 + 32, 8);
+          }
+#endif
+        }
+      }
+    }
+    for (; bx < bwidth; ++bx) {
+      const uint32_t baseX = bx * I8BlockWidth;
+      const uint32_t count = std::min(w - baseX, I8BlockWidth);
+      for (uint32_t y = 0; y < numRows; ++y) {
+        uint8_t* target = dst + static_cast<size_t>(baseY + y) * rowPitch + baseX * TexelBytes;
+        const uint8_t* row = in + y * I8BlockWidth;
+        if constexpr (Rgba) {
+          ExpandI8Row(target, row, count);
+        } else {
+          std::memcpy(target, row, count);
+        }
+      }
+      in += I8BlockWidth * I8BlockHeight;
+    }
+  }
+  return in;
+}
+
+template <bool Rgba>
+static ByteBuffer DecodeTiledI8(uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint8_t> data) {
+  constexpr size_t TexelBytes = Rgba ? 4 : 1;
+  ByteBuffer buf{ComputeMippedTexelCount(width, height, mips) * TexelBytes};
+
+  uint32_t w = width;
+  uint32_t h = height;
+  uint8_t* targetMip = buf.data();
+  const uint8_t* in = data.data();
+  for (uint32_t mip = 0; mip < mips; ++mip) {
+    in = DecodeTiledI8Level<Rgba>(w, h, in, targetMip, static_cast<size_t>(w) * TexelBytes);
+    targetMip += static_cast<size_t>(w) * h * TexelBytes;
+    if (w > 1) {
+      w /= 2;
+    }
+    if (h > 1) {
+      h /= 2;
+    }
+  }
+
+  return buf;
+}
 
 struct TextureDecoderRG8 {
   struct Source {
@@ -573,6 +685,11 @@ static ByteBuffer BuildRGBA8FromBC1(uint32_t width, uint32_t height, uint32_t mi
 }
 
 ConvertedTexture convert_texture(u32 format, uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint8_t> data) {
+  return convert_texture(format, to_wgpu(format), width, height, mips, data);
+}
+
+ConvertedTexture convert_texture(u32 format, wgpu::TextureFormat targetFormat, uint32_t width, uint32_t height,
+                                 uint32_t mips, ArrayRef<uint8_t> data) {
   ZoneScoped;
   ByteBuffer converted;
   switch (format) {
@@ -603,7 +720,8 @@ ConvertedTexture convert_texture(u32 format, uint32_t width, uint32_t height, ui
     converted = DecodeTiled<TextureDecoderI4>(width, height, mips, data);
     break;
   case GX_TF_I8:
-    converted = DecodeTiled<TextureDecoderI8>(width, height, mips, data);
+    converted = targetFormat == wgpu::TextureFormat::R8Unorm ? DecodeTiledI8<false>(width, height, mips, data)
+                                                             : DecodeTiledI8<true>(width, height, mips, data);
     break;
   case GX_TF_IA4:
     converted = DecodeTiled<TextureDecoderIA4>(width, height, mips, data);
@@ -633,19 +751,33 @@ ConvertedTexture convert_texture(u32 format, uint32_t width, uint32_t height, ui
     converted = BuildRGBA8FromCMPR(width, height, mips, data);
     break;
   }
-  const auto wgpuFormat = to_wgpu(format);
   bool hasArbitraryMips = false;
-  if (!is_pc_texture_format(format) && wgpuFormat == wgpu::TextureFormat::RGBA8Unorm && mips > 1) {
+  if (!is_pc_texture_format(format) && targetFormat == wgpu::TextureFormat::RGBA8Unorm && mips > 1) {
     hasArbitraryMips = arb_mip_check(width, height, mips, converted);
   }
   return {
-      .format = wgpuFormat,
+      .format = targetFormat,
       .width = width,
       .height = height,
       .mips = mips,
       .data = std::move(converted),
       .hasArbitraryMips = hasArbitraryMips,
   };
+}
+
+size_t i8_tiled_size(uint32_t width, uint32_t height) noexcept {
+  const size_t bwidth = (static_cast<size_t>(width) + (I8BlockWidth - 1)) / I8BlockWidth;
+  const size_t bheight = (static_cast<size_t>(height) + (I8BlockHeight - 1)) / I8BlockHeight;
+  return bwidth * bheight * I8BlockWidth * I8BlockHeight;
+}
+
+void decode_i8_level(bool rgba, uint32_t width, uint32_t height, const uint8_t* data, uint8_t* dst,
+                     size_t rowPitch) noexcept {
+  if (rgba) {
+    DecodeTiledI8Level<true>(width, height, data, dst, rowPitch);
+  } else {
+    DecodeTiledI8Level<false>(width, height, data, dst, rowPitch);
+  }
 }
 
 ConvertedTexture convert_tlut(u32 format, uint32_t width, ArrayRef<uint8_t> data) {

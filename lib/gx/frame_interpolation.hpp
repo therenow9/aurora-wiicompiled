@@ -9,10 +9,11 @@
 // Frame interpolation: generates intermediate presentation frames between two consecutive 60 Hz
 // guest frames by re-staging each perspective draw's uniform block with interpolated transforms.
 namespace aurora::gx {
-constexpr uint32_t MaxInterpolatedFrames = 3;
+constexpr uint32_t MaxInterpolatedFrames = 5;
 
-// Identifies a draw across frames. `combined` includes the geometry signature and is exact, while
-// `pipeline`/`texture` is the material-only fallback for meshes whose vertex data changes.
+// Identifies a draw across frames. `combined` includes the geometry signature and is exact but
+// leaves the texture out, so a texture animation keeps it; `pipeline`/`texture` is the
+// material-only fallback for meshes whose vertex data changes.
 struct FrameInterpolationDrawIdentity {
   HashType combined = 0;
   HashType pipeline = 0;
@@ -22,9 +23,15 @@ struct FrameInterpolationDrawIdentity {
   HashType matrixTopology = 0;
 };
 
+FrameInterpolationDrawIdentity make_interpolation_draw_identity(HashType geometry, HashType pipeline,
+                                                                HashType texture,
+                                                                HashType matrixTopology) noexcept;
+
 // Where the transforms live inside a draw's staged uniform block. Offsets are
 // relative to the start of the mapped range.
 struct InterpolatedUniformLayout {
+  // The block as staged, read only during record_interpolation_draw; it must not point into the
+  // write-combined frame staging.
   const uint8_t* sourceUniformData = nullptr;
   size_t uniformSize = 0;
   size_t projectionOffset = 0;
@@ -39,13 +46,19 @@ namespace detail {
 // Defined in frame_interpolation.cpp, exposed so the early-outs below stay inline: the shipped
 // build compiles shards without LTO, so a cross-TU call would land on every draw in the frame.
 extern std::atomic_uint32_t g_frameInterpolationFps;
+// Latched per frame by begin_frame_interpolation.
+extern std::atomic_bool g_frameInterpolationRecording;
 } // namespace detail
 
-// 0 when interpolation is disabled; otherwise the configured target (120/180/240).
+// 0 when interpolation is disabled; otherwise the configured target (120/180/240/300/360).
 inline uint32_t frame_interpolation_fps() noexcept {
   return detail::g_frameInterpolationFps.load(std::memory_order_acquire);
 }
-inline bool frame_interpolation_active() noexcept { return frame_interpolation_fps() != 0; }
+// Whether the frame being recorded stages interpolated slots: interpolation is enabled and the display
+// refreshes fast enough to show them.
+inline bool frame_interpolation_active() noexcept {
+  return detail::g_frameInterpolationRecording.load(std::memory_order_acquire);
+}
 
 void set_frame_interpolation_fps(uint32_t targetFps) noexcept;
 
@@ -83,7 +96,8 @@ bool interpolate_transform(const Mat3x4<float>& previous, const Mat3x4<float>& c
 bool interpolate_transform_midpoint(const Mat3x4<float>& previous, const Mat3x4<float>& current,
                                     Mat3x4<float>& output) noexcept;
 // Matrix palettes are already-composed skinning transforms, so interpolating their coefficients
-// keeps shared boundaries intact. Ordinary one-matrix draws keep the rigid TRS path above.
+// keeps shared boundaries intact. A matrix turned past 90 degrees keeps its current basis and
+// only blends its translation. Ordinary one-matrix draws keep the rigid TRS path above.
 bool interpolate_indexed_transform(const Mat3x4<float>& previous,
                                    const Mat3x4<float>& current, float weight,
                                    Mat3x4<float>& output) noexcept;

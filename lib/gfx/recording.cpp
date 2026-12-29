@@ -54,6 +54,7 @@ struct FrameRecorder {
   webgpu::TextureWithSampler offscreenDepth;
   Viewport cachedViewport;
   ClipRect cachedScissor;
+  RenderTargetLayout cachedLayout;
   bool suppressRenderWorker = false;
   bool normalRequested = false;
 #ifdef AURORA_GFX_DEBUG_GROUPS
@@ -266,8 +267,11 @@ FrameOp capture_frame_op(FramePacket& frame, FrameOpType type, uint32_t index) {
           type == FrameOpType::Readback && index < frame.readbackTasks.size() ? &frame.readbackTasks[index] : nullptr,
       .highWater = current_high_water(frame),
   };
-  op.textureUploads.reserve(op.highWater.textureUploadCount);
-  for (size_t i = 0; i < op.highWater.textureUploadCount; ++i) {
+  // Only the uploads queued since the previous op: ops encode in order, and the render worker must not index the
+  // growing upload deque.
+  op.textureUploadBase = frame.ops.empty() ? 0 : frame.ops.back().highWater.textureUploadCount;
+  op.textureUploads.reserve(op.highWater.textureUploadCount - op.textureUploadBase);
+  for (size_t i = op.textureUploadBase; i < op.highWater.textureUploadCount; ++i) {
     op.textureUploads.push_back(&frame.textureUploads[i]);
   }
   return op;
@@ -312,6 +316,38 @@ Range map(ByteBuffer& target, size_t length, size_t alignment) {
     target.append_zeroes(length);
   }
   return {static_cast<uint32_t>(begin), static_cast<uint32_t>(length)};
+}
+
+// Like map, for regions the caller overwrites entirely; only the alignment padding is zeroed.
+Range map_uninitialized(ByteBuffer& target, size_t length, size_t alignment) {
+  if (alignment != 0) {
+    const size_t begin = target.size();
+    const size_t alignedBegin = AURORA_ALIGN(begin, alignment);
+    if (alignedBegin > begin) {
+      target.append_zeroes(alignedBegin - begin);
+    }
+  }
+  auto begin = target.size();
+  if (length > 0) {
+    target.append_uninitialized(length);
+  }
+  return {static_cast<uint32_t>(begin), static_cast<uint32_t>(length)};
+}
+
+// Reserves upload staging for `rowsPerImage` rows at the 256-byte copy pitch. Only the row padding past
+// `bytesPerRow` is zeroed; the caller writes every row.
+Range map_texture_rows(uint32_t bytesPerRow, uint32_t rowsPerImage) {
+  const auto copyBytesPerRow = AURORA_ALIGN(bytesPerRow, 256);
+  auto& staging = current_frame_packet().textureUpload;
+  const auto range = map_uninitialized(staging, static_cast<size_t>(copyBytesPerRow) * rowsPerImage, 0);
+  if (copyBytesPerRow > bytesPerRow) {
+    u8* padding = staging.data() + range.offset + bytesPerRow;
+    for (u32 i = 0; i < rowsPerImage; ++i) {
+      std::memset(padding, 0, copyBytesPerRow - bytesPerRow);
+      padding += copyBytesPerRow;
+    }
+  }
+  return range;
 }
 
 // For our public API, warn instead of fatal-ing when called outside an active recording frame.
@@ -555,14 +591,11 @@ void enqueue_op(FramePacket& frame, uint32_t opIndex) {
   if (opIndex >= frame.ops.size() || g_recorder.suppressRenderWorker) {
     return;
   }
-  auto op = frame.ops[opIndex];
-  render_worker::enqueue_encode_pass(frame.frameId, opIndex, [packet = &frame, op = std::move(op)] {
-    if (op.renderPass == nullptr && op.textureCopy == nullptr && op.encoderTask == nullptr &&
-        op.readbackTask == nullptr) {
-      return;
-    }
-    encode_op(packet->encoder, *packet, op);
-  });
+  // Appending to the deque preserves pointers. The sealed op lives through the final replay.
+  const auto* op = &frame.ops[opIndex];
+  // Every op is encoded, even one without work, so its texture uploads are copied before the next op's.
+  render_worker::enqueue_encode_pass(frame.frameId, opIndex,
+                                     [packet = &frame, op] { encode_op(packet->encoder, *packet, *op); });
 }
 
 void enqueue_pass(FramePacket& frame, uint32_t passIndex) {
@@ -728,6 +761,16 @@ void queue_texture_upload_data(const uint8_t* data, uint32_t bytesPerRow, uint32
       .rowsPerImage = rowsPerImage,
   };
   queue_texture_upload(TextureUpload{layout, std::move(tex), size, std::move(buffer)});
+}
+
+uint8_t* map_texture_upload(uint32_t bytesPerRow, uint32_t rowsPerImage, Range& range) {
+  const auto copyBytesPerRow = AURORA_ALIGN(bytesPerRow, 256);
+  auto& frame = current_frame_packet();
+  if (frame.textureUpload.size() + copyBytesPerRow * rowsPerImage > TextureUploadSize) {
+    return nullptr;
+  }
+  range = map_texture_rows(bytesPerRow, rowsPerImage);
+  return frame.textureUpload.data() + range.offset;
 }
 
 void queue_texture_copy(wgpu::TexelCopyTextureInfo src, wgpu::TexelCopyTextureInfo dst, wgpu::Extent3D size) {
@@ -971,7 +1014,13 @@ bool has_normal_attachment() noexcept {
 
 RenderTargetLayout get_render_target_layout() noexcept {
   CHECK(g_recorder.currentRenderPass != UINT32_MAX, "get_render_target_layout called outside of a frame");
-  return current_render_passes()[g_recorder.currentRenderPass].target_layout();
+  // Draws query this per draw, so keep the hashed key while the targets stay the same.
+  auto layout = current_render_passes()[g_recorder.currentRenderPass].unkeyed_target_layout();
+  if (g_recorder.cachedLayout.key == 0 || !same_render_targets(layout, g_recorder.cachedLayout)) {
+    finalize_render_target_layout(layout);
+    g_recorder.cachedLayout = layout;
+  }
+  return g_recorder.cachedLayout;
 }
 
 bool push_custom_draw(DrawTypeId type, const void* payload, size_t payloadSize) {
@@ -1283,7 +1332,7 @@ std::pair<std::span<uint8_t>, Range> map_uniform(size_t length) {
     return {};
   }
   auto& uniforms = current_frame_packet().uniforms;
-  const auto range = map(uniforms, length, resources().limits.minUniformBufferOffsetAlignment);
+  const auto range = map_uninitialized(uniforms, length, resources().limits.minUniformBufferOffsetAlignment);
   return {std::span{uniforms.data() + range.offset, range.size}, range};
 }
 
@@ -1300,24 +1349,47 @@ bool uniform_space_available(size_t length, size_t count, size_t reserve) noexce
   return uniforms.size() + needed <= uniforms.capacity();
 }
 
-const uint8_t* uniform_data(const Range& range) noexcept {
-  return current_frame_packet().uniforms.data() + range.offset;
+namespace {
+// Whether `length` bytes fit after padding the region to `alignment`. A mapped staging region cannot grow,
+// so filling it past capacity would abort the process.
+bool region_fits(const ByteBuffer& region, size_t length, size_t alignment) noexcept {
+  if (region.owned()) {
+    return true;
+  }
+  const size_t begin = alignment != 0 ? AURORA_ALIGN(region.size(), alignment) : region.size();
+  return begin <= region.capacity() && length <= region.capacity() - begin;
 }
+} // namespace
 
-const uint8_t* vertex_data(const Range& range) noexcept { return current_frame_packet().verts.data() + range.offset; }
+bool draw_space_available(size_t vertBytes, size_t indexBytes, size_t storageBytes, size_t storageAllocations,
+                          size_t uniformBytes) noexcept {
+  if (!g_recorder.active()) {
+    // The push helpers reject the draw themselves outside a recording.
+    return true;
+  }
+  const auto& frame = current_frame_packet();
+  const auto& limits = resources().limits;
+  const size_t storageAlignment = limits.minStorageBufferOffsetAlignment;
+  return region_fits(frame.verts, vertBytes, 4) && region_fits(frame.indices, indexBytes, 4) &&
+         region_fits(frame.storage, storageBytes + storageAllocations * storageAlignment, storageAlignment) &&
+         region_fits(frame.uniforms, uniformBytes, limits.minUniformBufferOffsetAlignment);
+}
 
 Range push_storage(const uint8_t* data, size_t length) {
   ZoneScoped;
   if (!check_recording("push_storage")) {
     return {};
   }
-  return push(current_frame_packet().storage, data, length, resources().limits.minStorageBufferOffsetAlignment);
+  auto& frame = current_frame_packet();
+  auto range = push(frame.storage, data, length, resources().limits.minStorageBufferOffsetAlignment);
+  range.offset += frame.storageBase;
+  return range;
 }
 
 Range push_texture_data(const uint8_t* data, u32 bytesPerRow, u32 rowsPerImage) {
   // For CopyBufferToTexture, we need an alignment of 256 per row (see Dawn kTextureBytesPerRowAlignment)
   const auto copyBytesPerRow = AURORA_ALIGN(bytesPerRow, 256);
-  const auto range = map(current_frame_packet().textureUpload, copyBytesPerRow * rowsPerImage, 0);
+  const auto range = map_texture_rows(bytesPerRow, rowsPerImage);
   u8* dst = current_frame_packet().textureUpload.data() + range.offset;
   for (u32 i = 0; i < rowsPerImage; ++i) {
     memcpy(dst, data, bytesPerRow);

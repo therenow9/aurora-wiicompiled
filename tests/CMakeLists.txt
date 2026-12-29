@@ -18,6 +18,12 @@ if (NOT TARGET gtest)
   FetchContent_MakeAvailable(googletest)
 endif ()
 
+if(WIN32 AND TARGET usb-1.0)
+  add_executable(windows_device_filter_tests windows_device_filter_test.cpp)
+  target_link_libraries(windows_device_filter_tests PRIVATE gtest_main)
+  gtest_discover_tests(windows_device_filter_tests)
+endif()
+
 add_executable(wpad_tests
   wpad_test.cpp
   wpad_header_test.c
@@ -64,17 +70,19 @@ gtest_discover_tests(input_tests)
 
 add_executable(pad_adapter_tests
   pad_adapter_test.cpp
+  pad_mapping_test.cpp
 )
 target_include_directories(pad_adapter_tests PRIVATE
   ../include
   ../lib
 )
-target_link_libraries(pad_adapter_tests PRIVATE aurora::pad gtest gtest_main)
+target_link_libraries(pad_adapter_tests PRIVATE aurora::pad absl::flat_hash_map gtest gtest_main)
 if (AURORA_ENABLE_GX)
-  target_link_libraries(pad_adapter_tests PRIVATE aurora::gx aurora::vi)
+  set(aurora_test_renderer_libs aurora::gx aurora::vi)
   if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_libraries(pad_adapter_tests PRIVATE $<LINK_GROUP:RESCAN,aurora::gx,aurora::vi,aurora::core>)
+    set(aurora_test_renderer_libs $<LINK_GROUP:RESCAN,aurora::gx,aurora::vi,aurora::core>)
   endif ()
+  target_link_libraries(pad_adapter_tests PRIVATE ${aurora_test_renderer_libs})
 endif ()
 aurora_copy_runtime_dlls(pad_adapter_tests)
 gtest_discover_tests(pad_adapter_tests)
@@ -189,10 +197,58 @@ if (AURORA_ENABLE_GX)
   aurora_copy_runtime_dlls(gx_texture_cache_tests)
   gtest_discover_tests(gx_texture_cache_tests)
 
+  add_executable(gx_frame_interpolation_tests
+    gx_frame_interpolation_test.cpp
+    ../lib/gx/frame_interpolation.cpp
+  )
+  target_include_directories(gx_frame_interpolation_tests PRIVATE
+    ../include
+    ../lib
+  )
+  target_compile_definitions(gx_frame_interpolation_tests PRIVATE AURORA TARGET_PC=1)
+  target_link_libraries(gx_frame_interpolation_tests PRIVATE
+    gtest
+    gtest_main
+    fmt::fmt
+    xxHash::xxhash
+    absl::flat_hash_map
+    dawn::dawncpp_headers
+    Tracy::TracyClient
+    ${AURORA_SDL3_TARGET}
+  )
+  gtest_discover_tests(gx_frame_interpolation_tests)
+
+  add_executable(gfx_texture_convert_tests
+    gfx_texture_convert_test.cpp
+    ../lib/gfx/texture_convert.cpp
+  )
+  target_include_directories(gfx_texture_convert_tests PRIVATE
+    ../include
+    ../lib
+  )
+  target_compile_definitions(gfx_texture_convert_tests PRIVATE AURORA TARGET_PC=1)
+  target_link_libraries(gfx_texture_convert_tests PRIVATE
+    gtest
+    gtest_main
+    fmt::fmt
+    xxHash::xxhash
+    dawn::webgpu_dawn
+    Tracy::TracyClient
+    ${AURORA_SDL3_TARGET}
+  )
+  aurora_copy_runtime_dlls(gfx_texture_convert_tests)
+  gtest_discover_tests(gfx_texture_convert_tests)
+
   add_executable(lru_cache_tests lru_cache_test.cpp)
   target_include_directories(lru_cache_tests PRIVATE ../lib)
   target_link_libraries(lru_cache_tests PRIVATE gtest gtest_main absl::flat_hash_map)
   gtest_discover_tests(lru_cache_tests)
+
+  find_package(Threads REQUIRED)
+  add_executable(shader_module_cache_tests shader_module_cache_test.cpp)
+  target_include_directories(shader_module_cache_tests PRIVATE ../lib)
+  target_link_libraries(shader_module_cache_tests PRIVATE gtest gtest_main absl::flat_hash_map Threads::Threads)
+  gtest_discover_tests(shader_module_cache_tests PROPERTIES TIMEOUT 30)
 
   add_executable(texture_replacement_streaming_tests
     texture_replacement_streaming_test.cpp
@@ -203,8 +259,7 @@ if (AURORA_ENABLE_GX)
   )
   target_compile_definitions(texture_replacement_streaming_tests PRIVATE AURORA TARGET_PC=1)
   target_link_libraries(texture_replacement_streaming_tests PRIVATE
-    aurora::gx
-    aurora::vi
+    ${aurora_test_renderer_libs}
     gtest
     gtest_main
   )
@@ -240,8 +295,7 @@ if (AURORA_ENABLE_GX)
   )
   target_compile_definitions(gfx_recording_tests PRIVATE AURORA TARGET_PC=1)
   target_link_libraries(gfx_recording_tests PRIVATE
-    aurora::gx
-    aurora::vi
+    ${aurora_test_renderer_libs}
     absl::flat_hash_map
     gtest
     gtest_main
@@ -258,14 +312,30 @@ if (AURORA_ENABLE_GX)
   )
   target_compile_definitions(gfx_readback_tests PRIVATE AURORA TARGET_PC=1)
   target_link_libraries(gfx_readback_tests PRIVATE
-    aurora::gx
-    aurora::vi
+    ${aurora_test_renderer_libs}
     absl::flat_hash_map
     gtest
     gtest_main
   )
   aurora_copy_runtime_dlls(gfx_readback_tests)
   gtest_discover_tests(gfx_readback_tests)
+
+  add_executable(vulkan_surface_tests
+    vulkan_surface_test.cpp
+  )
+  target_include_directories(vulkan_surface_tests PRIVATE
+    ../include
+    ../lib
+  )
+  target_compile_definitions(vulkan_surface_tests PRIVATE AURORA TARGET_PC=1)
+  target_link_libraries(vulkan_surface_tests PRIVATE
+    ${aurora_test_renderer_libs}
+    absl::flat_hash_map
+    gtest
+    gtest_main
+  )
+  aurora_copy_runtime_dlls(vulkan_surface_tests)
+  gtest_discover_tests(vulkan_surface_tests PROPERTIES TIMEOUT 60)
 endif () # AURORA_ENABLE_GX
 
 # DVD API tests

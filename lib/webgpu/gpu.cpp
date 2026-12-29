@@ -20,6 +20,7 @@
 
 #include "../gx/gx.hpp"
 #include "../gfx/frame.hpp"
+#include "../gfx/presentation.hpp"
 #include "../gfx/recording.hpp"
 #include "../gfx/render_worker.hpp"
 #include "../internal.hpp"
@@ -68,7 +69,12 @@ bool g_bcTexturesSupported = false;
 bool g_astcTexturesSupported = false;
 bool g_textureComponentSwizzleSupported = false;
 static std::atomic_bool g_initialized = false;
+// Set when the device is lost before initialize() finishes, so a broken backend fails over to the next one.
+static std::atomic_bool g_deviceLostDuringInit = false;
 static std::atomic_bool g_vsyncEnabled = true;
+static std::string g_ignoredCpuAdapter;
+// A hardware adapter was found on some backend, so a failure there is not a missing driver.
+static bool g_foundHardwareAdapter = false;
 
 namespace {
 
@@ -775,6 +781,7 @@ static bool release_surface_locked() noexcept {
   }
   g_surface.Unconfigure();
   g_surface = {};
+  gfx::presentation::reset_vblank_pacing();
   return true;
 }
 
@@ -862,6 +869,7 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
   }
   const wgpu::BackendType backend = to_wgpu_backend(auroraBackend);
   Log.info("Attempting to initialize {}", magic_enum::enum_name(backend));
+  g_deviceLostDuringInit = false;
 #if 0
   // D3D12's debug layer is very slow
   g_dawnInstance->EnableBackendValidation(backend != WGPUBackendType::D3D12);
@@ -923,9 +931,13 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
   }
   if (!allowCpu && g_adapterInfo.adapterType == wgpu::AdapterType::CPU && backend != wgpu::BackendType::Null) {
     Log.warn("Ignoring CPU adapter: {}", adapterName);
+    g_ignoredCpuAdapter = std::string{std::string_view{adapterName}};
     g_adapterInfo = {};
     g_adapter = {};
     return false;
+  }
+  if (g_adapterInfo.adapterType != wgpu::AdapterType::CPU) {
+    g_foundHardwareAdapter = true;
   }
   auto description = g_adapterInfo.description;
   if (description.IsUndefined()) {
@@ -1016,6 +1028,14 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
         requiredFeatures.push_back(feature);
       }
 #endif
+#ifdef WEBGPU_DAWN
+      // The game, GX worker and render worker threads all call into the device. Without this, Dawn leaves
+      // its device state unguarded, and on D3D12 bind groups created and released on different threads
+      // corrupt the shared sampler heap cache.
+      if (feature == wgpu::FeatureName::ImplicitDeviceSynchronization) {
+        requiredFeatures.push_back(feature);
+      }
+#endif
     }
     std::string featureList;
     for (auto featureName : requiredFeatures) {
@@ -1088,6 +1108,9 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
           if (g_initialized) {
             FATAL("Device lost: {}", message);
           } else {
+            if (reason != wgpu::DeviceLostReason::Destroyed) {
+              g_deviceLostDuringInit = true;
+            }
             Log.warn("Device lost: {}", message);
           }
         });
@@ -1148,8 +1171,33 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
   create_resample_pipeline();
   gpu_prof::initialize();
   resize_swapchain(size.fb_width, size.fb_height, size.native_fb_width, size.native_fb_height, true);
+  // Creating the swapchain is where a driver most often gives up (DXGI_ERROR_DEVICE_REMOVED on hybrid
+  // laptops). Carrying on with a lost device fails every frame later, so let the caller try another backend.
+  g_instance.ProcessEvents();
+  if (g_deviceLostDuringInit) {
+    Log.error("The {} device was lost during initialization", backendName);
+    gpu_prof::shutdown();
+    {
+      window::SurfaceLock surfaceLock;
+      g_surface = {};
+    }
+    g_frameBuffer = {};
+    g_frameBufferResolved = {};
+    g_depthBuffer = {};
+    g_normalBuffer = {};
+    g_CopyBindGroup = {};
+    g_queue = {};
+    g_device = {};
+    g_adapter = {};
+    g_adapterInfo = {};
+    return false;
+  }
   g_initialized = true;
   return true;
+}
+
+std::string_view ignored_cpu_adapter() noexcept {
+  return g_foundHardwareAdapter ? std::string_view{} : std::string_view{g_ignoredCpuAdapter};
 }
 
 void shutdown() {
@@ -1190,6 +1238,14 @@ void release_surface() noexcept {
   }
 }
 
+void drop_surface() noexcept {
+  window::SurfaceLock surfaceLock;
+  if (g_surface) {
+    g_surface = {};
+    gfx::presentation::reset_vblank_pacing();
+  }
+}
+
 static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t nativeWidth, uint32_t nativeHeight,
                                       bool force) {
   if (!g_surface || !g_device || width == 0 || height == 0 || nativeHeight == 0 || nativeWidth == 0) {
@@ -1221,6 +1277,7 @@ static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t 
     window::SurfaceLock surfaceLock;
     g_surface.Configure(&surfaceConfiguration);
   }
+  gfx::presentation::reset_vblank_pacing();
   g_frameBuffer = create_render_texture(width, height, true);
   g_frameBufferResolved = create_render_texture(width, height, false);
   g_depthBuffer = create_depth_texture(width, height);
